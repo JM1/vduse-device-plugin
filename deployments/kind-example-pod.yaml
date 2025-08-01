@@ -1,0 +1,196 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vduse-example
+  namespace: default
+  labels:
+    app: vduse-example
+spec:
+  containers:
+  - name: vduse-consumer
+    image: fedora:rawhide
+    
+    # Request VDUSE devices
+    resources:
+      limits:
+        vduse.com/device: 1
+      requests:
+        vduse.com/device: 1
+    
+    # Security context
+    securityContext:
+      privileged: true
+      capabilities:
+        add:
+        - SYS_ADMIN
+    
+    # Environment variables (will be set by device plugin)
+    env:
+    - name: MY_NODE_NAME
+      valueFrom:
+        fieldRef:
+          fieldPath: spec.nodeName
+    
+    # Command to run inside container
+    command:
+    - /bin/bash
+    - -c
+    - |
+      echo "=== VDUSE Device Plugin Example ==="
+      echo "Node: $MY_NODE_NAME"
+      echo ""
+      
+      echo "=== Environment Variables ==="
+      env | grep VDUSE || echo "No VDUSE environment variables found"
+      echo ""
+      
+      echo "=== Available Devices ==="
+      ls -la /dev/ | grep -E "(vhost-vdpa|virtio)" || echo "No vhost-vdpa/virtio devices found in /dev/"
+      echo ""
+      
+      echo "=== VDUSE Directory (Not accessible from container) ==="
+      echo "Note: VDUSE devices are not exposed to containers for security reasons"
+      echo ""
+      
+      echo "=== Sysfs Information ==="
+      if [ -d "/sys/class/vdpa" ]; then
+        echo "vDPA devices:"
+        ls -la /sys/class/vdpa/
+      else
+        echo "/sys/class/vdpa not found"
+      fi
+      echo ""
+      
+      if [ -d "/sys/class/virtio" ]; then
+        echo "Virtio devices:"
+        ls -la /sys/class/virtio/ | head -10
+      else
+        echo "/sys/class/virtio not found"
+      fi
+      echo ""
+      
+      echo "=== Device Information ==="
+      
+      # Find all allocated VDUSE devices by scanning environment variables
+      device_found=false
+      for var in $(env | grep "^VDUSE_.*_VHOST_PATH=" | cut -d= -f1); do
+        device_found=true
+        vhost_path=$(printenv "$var")
+        
+        # Extract device identifier from variable name
+        device_id_var="${var%_VHOST_PATH}_DEVICE_ID"
+        device_id=$(printenv "$device_id_var")
+        
+        bridge_name_var="${var%_VHOST_PATH}_BRIDGE_NAME" 
+        bridge_name=$(printenv "$bridge_name_var")
+        
+        echo "Found VDUSE device: $device_id"
+        echo "  Bridge: $bridge_name"
+        echo "  Vhost device: $vhost_path"
+        
+        # Check if vhost device exists and is accessible
+        if [ -e "$vhost_path" ]; then
+          echo "  Status: vhost device accessible"
+          ls -la "$vhost_path"
+        else
+          echo "  Status: vhost device not found!"
+        fi
+        echo ""
+      done
+      
+      if [ "$device_found" = false ]; then
+        echo "No VDUSE devices found - no VDUSE_*_DEVICE_PATH environment variables set"
+      fi
+      echo ""
+      
+      echo "=== Running indefinitely (use kubectl delete pod to stop) ==="
+      while true; do
+        echo "$(date): VDUSE device plugin example is running..."
+        sleep 60
+      done
+    
+    # Volume mounts (devices will be mounted by device plugin)
+    volumeMounts: []
+    
+    # Resource requirements
+    resources:
+      limits:
+        cpu: 100m
+        memory: 100Mi
+        vduse.com/device: 1
+      requests:
+        cpu: 50m
+        memory: 50Mi
+        vduse.com/device: 1
+  
+  # Pod-level settings
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 30
+  
+  # Scheduling constraints
+  nodeSelector:
+    kubernetes.io/os: linux
+
+---
+# Example pod that requests multiple VDUSE devices
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vduse-multi-device-example
+  namespace: default
+  labels:
+    app: vduse-multi-device-example
+spec:
+  containers:
+  - name: vduse-consumer
+    image: fedora:rawhide
+    
+    # Request multiple VDUSE devices
+    resources:
+      limits:
+        vduse.com/device: 2
+      requests:
+        vduse.com/device: 2
+    
+    # Security context
+    securityContext:
+      privileged: true
+      capabilities:
+        add:
+        - SYS_ADMIN
+    
+    # Command to run inside container
+    command:
+    - /bin/bash
+    - -c
+    - |
+      echo "=== Multi-Device VDUSE Example ==="
+      echo "Requesting 2 VDUSE devices"
+      echo ""
+      
+      echo "=== Environment Variables ==="
+      env | grep VDUSE | sort || echo "No VDUSE environment variables found"
+      echo ""
+      
+      echo "=== Available Devices ==="
+      ls -la /dev/ | grep -E "(vduse|vdpa)" || echo "No VDUSE/vDPA devices found"
+      echo ""
+      
+      echo "=== Device Details ==="
+      for dev in /dev/vduse/* /dev/vdpa*; do
+        if [ -e "$dev" ]; then
+          echo "Device: $dev"
+          ls -la "$dev"
+          echo ""
+        fi
+      done
+      
+      echo "=== Keeping pod alive ==="
+      while true; do
+        echo "$(date): Multi-device example running with $(ls /dev/vduse/* /dev/vdpa* 2>/dev/null | wc -l) devices"
+        sleep 60
+      done
+    
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/os: linux 

@@ -1,0 +1,105 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: registry-system
+  labels:
+    name: registry-system
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: internal-registry
+  namespace: registry-system
+  labels:
+    app: internal-registry
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: internal-registry
+  template:
+    metadata:
+      labels:
+        app: internal-registry
+    spec:
+      containers:
+      - name: registry
+        image: registry:2
+        ports:
+        - containerPort: 5000
+          name: registry
+        env:
+        - name: REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY
+          value: /var/lib/registry
+        - name: REGISTRY_STORAGE_DELETE_ENABLED
+          value: "true"
+        - name: REGISTRY_LOG_LEVEL
+          value: info
+        volumeMounts:
+        - name: registry-storage
+          mountPath: /var/lib/registry
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        livenessProbe:
+          httpGet:
+            path: /v2/
+            port: 5000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /v2/
+            port: 5000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      volumes:
+      - name: registry-storage
+        emptyDir:
+          sizeLimit: 10Gi
+      restartPolicy: Always
+      nodeSelector:
+        kubernetes.io/os: linux
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: internal-registry
+  namespace: registry-system
+  labels:
+    app: internal-registry
+spec:
+  selector:
+    app: internal-registry
+  ports:
+  - name: registry
+    port: 5000
+    targetPort: 5000
+    protocol: TCP
+  type: ClusterIP
+
+---
+# Optional: NodePort service for external access during development
+apiVersion: v1
+kind: Service
+metadata:
+  name: internal-registry-nodeport
+  namespace: registry-system
+  labels:
+    app: internal-registry
+spec:
+  selector:
+    app: internal-registry
+  ports:
+  - name: registry
+    port: 5000
+    targetPort: 5000
+    nodePort: 30500
+    protocol: TCP
+  type: NodePort 

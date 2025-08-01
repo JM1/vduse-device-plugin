@@ -1,0 +1,330 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vduse-ovs-example
+  namespace: default
+  labels:
+    app: vduse-ovs-example
+spec:
+  containers:
+  - name: vduse-consumer
+    image: fedora:rawhide
+    
+    # Request VDUSE device from bridge 'br0'
+    resources:
+      limits:
+        vduse.com/bridge-br0: 1
+      requests:
+        vduse.com/bridge-br0: 1
+    
+    # Security context
+    securityContext:
+      privileged: true
+      capabilities:
+        add:
+        - SYS_ADMIN
+    
+    # Environment variables (will be set by device plugin)
+    env:
+    - name: MY_NODE_NAME
+      valueFrom:
+        fieldRef:
+          fieldPath: spec.nodeName
+    
+    # Command to run inside container
+    # Volume mounts for accessing containerized OVS
+    volumeMounts:
+    - name: ovs-run
+      mountPath: /var/run/openvswitch
+      readOnly: true
+    
+    command:
+    - /bin/bash
+    - -c
+    - |
+      echo "=== VDUSE OVS Bridge Device Plugin Example ==="
+      echo "Node: $MY_NODE_NAME"
+      echo ""
+      
+      echo "=== Environment Variables ==="
+      env | grep VDUSE | sort || echo "No VDUSE environment variables found"
+      echo ""
+      
+      echo "=== Available Devices ==="
+      ls -la /dev/ | grep -E "(vduse|vdpa|vhost)" || echo "No VDUSE/vDPA devices found in /dev/"
+      echo ""
+      
+      echo "=== VDUSE Directory ==="
+      if [ -d "/dev/vduse" ]; then
+        ls -la /dev/vduse/
+      else
+        echo "/dev/vduse directory not found"
+      fi
+      echo ""
+      
+      echo "=== Device Information ==="
+      
+      # Find all allocated VDUSE devices by scanning environment variables
+      device_found=false
+      bridge_names=""
+      
+      for var in $(env | grep "^VDUSE_.*_VHOST_PATH=" | cut -d= -f1); do
+        device_found=true
+        vhost_path=$(printenv "$var")
+        
+        # Extract device identifier from variable name
+        device_id_var="${var%_VHOST_PATH}_DEVICE_ID"
+        device_id=$(printenv "$device_id_var")
+        
+        bridge_name_var="${var%_VHOST_PATH}_BRIDGE_NAME" 
+        bridge_name=$(printenv "$bridge_name_var")
+        
+        echo "Found VDUSE device: $device_id"
+        echo "  Bridge name: $bridge_name"
+        echo "  vhost path: $vhost_path"
+        echo ""
+        
+        # Collect unique bridge names for OVS section
+        if [ "$bridge_name" != "unknown" ] && [ -z "$bridge_names" ]; then
+          bridge_names="$bridge_name"
+        elif [ "$bridge_name" != "unknown" ] && ! echo "$bridge_names" | grep -q "$bridge_name"; then
+          bridge_names="$bridge_names $bridge_name"
+        fi
+        
+        # Check vhost device accessibility (only device exposed to container)
+        if [ -e "$vhost_path" ]; then
+          echo "  vhost-vdpa device exists and is accessible:"
+          ls -la "$vhost_path"
+        else
+          echo "  vhost-vdpa device not found or not accessible"
+        fi
+        echo ""
+      done
+      
+      if [ "$device_found" = false ]; then
+        echo "No VDUSE devices found - no VDUSE_*_VHOST_PATH environment variables set"
+      fi
+      echo ""
+      
+      echo "=== OVS Bridge Information (Containerized) ==="
+      echo "OVS runtime directory:"
+      ls -la /var/run/openvswitch/ 2>/dev/null || echo "OVS runtime directory not accessible"
+      echo ""
+      
+      # Install OVS client tools in the container for testing
+      if ! command -v ovs-vsctl > /dev/null 2>&1; then
+        echo "Installing OVS client tools..."
+        dnf install -y openvswitch 2>/dev/null || echo "Failed to install OVS tools"
+      fi
+      
+      if command -v ovs-vsctl > /dev/null 2>&1; then
+        echo "Available OVS bridges (via containerized OVS):"
+        ovs-vsctl list-br 2>/dev/null || echo "Failed to list OVS bridges"
+        echo ""
+        if [ -n "$bridge_names" ]; then
+          for bridge in $bridge_names; do
+            echo "Ports on bridge $bridge:"
+            ovs-vsctl list-ports "$bridge" 2>/dev/null || echo "Failed to list ports"
+            echo ""
+            echo "Bridge details for $bridge:"
+            ovs-vsctl show | grep -A 10 "$bridge" 2>/dev/null || echo "Failed to show bridge details"
+            echo ""
+          done
+        fi
+      else
+        echo "ovs-vsctl not available in container and installation failed"
+        echo "Note: OVS is running in containerized DaemonSet, accessible via /var/run/openvswitch/"
+      fi
+      echo ""
+      
+      echo "=== Running indefinitely (use kubectl delete pod to stop) ==="
+      while true; do
+        echo "$(date): VDUSE OVS device plugin example is running..."
+        sleep 60
+      done
+    
+  # Volumes for accessing containerized OVS
+  volumes:
+  - name: ovs-run
+    hostPath:
+      path: /var/run/openvswitch
+      type: Directory
+  
+  # Pod-level settings
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 30
+  
+  # Scheduling constraints
+  nodeSelector:
+    kubernetes.io/os: linux
+
+---
+# Example pod that requests devices from multiple bridges
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vduse-multi-bridge-example
+  namespace: default
+  labels:
+    app: vduse-multi-bridge-example
+spec:
+  containers:
+  - name: vduse-consumer
+    image: fedora:rawhide
+    
+    # Request VDUSE devices from multiple bridges
+    resources:
+      limits:
+        vduse.com/bridge-br0: 1
+        vduse.com/bridge-br1: 1
+      requests:
+        vduse.com/bridge-br0: 1
+        vduse.com/bridge-br1: 1
+    
+    # Security context
+    securityContext:
+      privileged: true
+      capabilities:
+        add:
+        - SYS_ADMIN
+    
+    # Volume mounts for accessing containerized OVS
+    volumeMounts:
+    - name: ovs-run
+      mountPath: /var/run/openvswitch
+      readOnly: true
+    
+    # Command to run inside container
+    command:
+    - /bin/bash
+    - -c
+    - |
+      echo "=== Multi-Bridge VDUSE Example ==="
+      echo "Requesting VDUSE devices from multiple bridges"
+      echo ""
+      
+      echo "=== Environment Variables ==="
+      env | grep VDUSE | sort || echo "No VDUSE environment variables found"
+      echo ""
+      
+      echo "=== Available Devices ==="
+      ls -la /dev/ | grep -E "(vduse|vdpa|vhost)" || echo "No VDUSE/vDPA devices found"
+      echo ""
+      
+      echo "=== Device Details ==="
+      for dev in /dev/vduse/* /dev/vhost-vdpa-*; do
+        if [ -e "$dev" ]; then
+          echo "Device: $dev"
+          ls -la "$dev"
+          echo ""
+        fi
+      done
+      
+      echo "=== OVS Bridge Status ==="
+      echo "OVS runtime directory:"
+      ls -la /var/run/openvswitch/ 2>/dev/null || echo "OVS runtime directory not accessible"
+      
+      # Install OVS tools if available
+      if ! command -v ovs-vsctl > /dev/null 2>&1; then
+        dnf install -y openvswitch 2>/dev/null || true
+      fi
+      
+      if command -v ovs-vsctl > /dev/null 2>&1; then
+        echo "Available bridges: $(ovs-vsctl list-br 2>/dev/null | tr '\n' ' ')"
+        echo "Bridge br0 ports: $(ovs-vsctl list-ports br0 2>/dev/null | wc -l) ports"
+        echo "Bridge br1 ports: $(ovs-vsctl list-ports br1 2>/dev/null | wc -l) ports"
+      fi
+      echo ""
+      
+      echo "=== Keeping pod alive ==="
+      while true; do
+        echo "$(date): Multi-bridge example running with $(ls /dev/vduse/* /dev/vhost-vdpa-* 2>/dev/null | wc -l) devices"
+        sleep 60
+      done
+    
+  # Volumes for accessing containerized OVS
+  volumes:
+  - name: ovs-run
+    hostPath:
+      path: /var/run/openvswitch
+      type: Directory
+  
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/os: linux
+
+---
+# Test pod for dynamic pool expansion
+# This pod requests a large number of devices to trigger pool expansion
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vduse-expansion-test
+  namespace: default
+  labels:
+    app: vduse-expansion-test
+spec:
+  containers:
+  - name: expansion-tester
+    image: fedora:rawhide
+    
+    # Request many devices to test expansion (adjust based on your pool size)
+    resources:
+      limits:
+        vduse.com/bridge-br0: 45  # Request 45 devices (90% of default 50-device pool)
+      requests:
+        vduse.com/bridge-br0: 45
+    
+    # Security context
+    securityContext:
+      privileged: true
+      capabilities:
+        add:
+        - SYS_ADMIN
+    
+    # Command to monitor expansion
+    command:
+    - /bin/bash
+    - -c
+    - |
+      echo "=== Dynamic Pool Expansion Test ==="
+      echo "Requesting 45 devices from bridge br0 to trigger expansion"
+      echo ""
+      
+      echo "=== Environment Variables ==="
+      env | grep VDUSE | sort || echo "No VDUSE environment variables found"
+      echo ""
+      
+      echo "=== Device Count ==="
+      device_count=$(ls /dev/vduse/* /dev/vhost-vdpa-* 2>/dev/null | wc -l)
+      echo "Total devices allocated: $device_count"
+      echo ""
+      
+      echo "=== Device List ==="
+      ls -la /dev/vduse/ 2>/dev/null || echo "No VDUSE devices found"
+      echo ""
+      ls -la /dev/vhost-vdpa-* 2>/dev/null || echo "No vhost-vdpa devices found"
+      echo ""
+      
+      echo "=== Instructions ==="
+      echo "1. Check device plugin logs for expansion messages:"
+      echo "   kubectl logs -n kube-system -l app=vduse-device-plugin --tail=50"
+      echo ""
+      echo "2. Check node resources after expansion:"
+      echo "   kubectl describe nodes | grep -A 2 'vduse.com/bridge-br0'"
+      echo ""
+      echo "3. Expected behavior with default settings:"
+      echo "   - Initial pool: 50 devices"
+      echo "   - This pod requests 45 devices (90% allocation)"
+      echo "   - Should trigger expansion to ~75 devices"
+      echo ""
+      
+      echo "=== Keeping pod alive for testing ==="
+      while true; do
+        echo "$(date): Expansion test pod running with $device_count devices allocated"
+        sleep 300  # 5 minutes
+      done
+    
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/os: linux 

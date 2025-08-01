@@ -1,0 +1,262 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vduse-device-plugin
+  namespace: kube-system
+  labels:
+    app: vduse-device-plugin
+    component: device-plugin
+spec:
+  selector:
+    matchLabels:
+      app: vduse-device-plugin
+  template:
+    metadata:
+      labels:
+        app: vduse-device-plugin
+        component: device-plugin
+    spec:
+      # Ensure the plugin runs on all nodes
+      tolerations:
+      - operator: Exists
+        effect: NoSchedule
+      - operator: Exists
+        effect: NoExecute
+      
+      # Node selector for nodes that support VDUSE
+      nodeSelector:
+        kubernetes.io/os: linux
+      
+      # Service account with appropriate permissions
+      serviceAccountName: vduse-device-plugin
+      
+      # Host network for direct device access
+      hostNetwork: true
+      hostPID: true
+      
+      # Priority class for system components
+      priorityClassName: system-node-critical
+      
+      # Load VDUSE/vDPA kernel modules before starting the device plugin
+      initContainers:
+      - name: vduse-modules-loader
+        image: localhost:30500/vduse-device-plugin:latest
+        imagePullPolicy: Always
+        command: ["/bin/bash"]
+        args:
+        - -c
+        - |
+          set -ex
+          # Load VDUSE and vDPA kernel modules
+          modprobe vduse || echo "vduse module already loaded or not available"
+          modprobe vdpa || echo "vdpa module already loaded or not available"
+          modprobe virtio_vdpa || echo "virtio_vdpa module already loaded or not available"
+          modprobe vhost_vdpa || echo "vhost_vdpa module already loaded or not available"
+        securityContext:
+          privileged: true
+        volumeMounts:
+        - name: sys
+          mountPath: /sys
+        - name: proc
+          mountPath: /proc
+        - name: modules
+          mountPath: /lib/modules
+          readOnly: true
+      
+      containers:
+      - name: vduse-device-plugin
+        image: localhost:30500/vduse-device-plugin:latest
+        imagePullPolicy: Always
+        
+        # Security context - must run as root
+        securityContext:
+          privileged: true
+          runAsUser: 0
+          capabilities:
+            add:
+            - SYS_ADMIN
+            - DAC_OVERRIDE
+        
+        # Resource limits
+        resources:
+          limits:
+            cpu: 100m
+            memory: 50Mi
+          requests:
+            cpu: 10m
+            memory: 20Mi
+        
+        # Environment variables
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        
+        # Dynamic Pool Expansion Configuration (optional)
+        # Uncomment and modify values as needed
+        # - name: VDUSE_DEFAULT_POOL_SIZE
+        #   value: "50"
+        # - name: VDUSE_EXPANSION_ENABLED
+        #   value: "true"
+        # - name: VDUSE_EXPANSION_THRESHOLD_PERCENT
+        #   value: "80"
+        # - name: VDUSE_EXPANSION_INCREMENT_PERCENT
+        #   value: "50"
+        # - name: VDUSE_EXPANSION_INCREMENT_MIN
+        #   value: "25"
+        # - name: VDUSE_EXPANSION_INCREMENT_MAX
+        #   value: "100"
+        # - name: VDUSE_MAX_POOL_SIZE
+        #   value: "500"
+        # - name: VDUSE_EXPANSION_COOLDOWN_SECONDS
+        #   value: "60"
+        
+        # Command and arguments
+        args:
+        #- --log-level=info
+        - --log-level=debug
+        - --log-format=text
+        
+        # Volume mounts
+        volumeMounts:
+        # Device plugin socket directory
+        - name: device-plugin
+          mountPath: /var/lib/kubelet/device-plugins
+        # Host /dev for device access
+        - name: dev
+          mountPath: /dev
+        # Host /host-sys for sysfs access (necessary for driverctl set-override command)
+        - name: host-sys
+          mountPath: /sys
+        # Host /proc for proc access
+        - name: proc
+          mountPath: /proc
+          #readOnly: true
+        # OVS socket directory for ovs-vsctl access (read-write for port management)
+        - name: ovs-run
+          mountPath: /var/run/openvswitch
+        # Host /host-proc directory (if it exists)
+        - name: host-proc
+          mountPath: /host-proc
+          readOnly: true
+        
+        # Liveness probe
+        livenessProbe:
+          exec:
+            command:
+            - /usr/local/bin/vduse-device-plugin
+            - --version
+          initialDelaySeconds: 30
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 3
+        
+        # Readiness probe
+        readinessProbe:
+          exec:
+            command:
+            - /usr/local/bin/vduse-device-plugin
+            - --version
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+      
+      # Volumes
+      volumes:
+      # Device plugin socket directory
+      - name: device-plugin
+        hostPath:
+          path: /var/lib/kubelet/device-plugins
+          type: DirectoryOrCreate
+      # Host /dev
+      - name: dev
+        hostPath:
+          path: /dev
+          type: Directory
+      # Host /sys
+      - name: sys
+        hostPath:
+          path: /sys
+          type: Directory
+      # Host /host-sys
+      - name: host-sys
+        hostPath:
+          path: /host-sys
+          type: Directory
+      # Host /proc
+      - name: proc
+        hostPath:
+          path: /proc
+          type: Directory
+      # Host /lib/modules for kernel module loading
+      - name: modules
+        hostPath:
+          path: /lib/modules
+          type: Directory
+      # OVS runtime directory for socket access
+      - name: ovs-run
+        hostPath:
+          path: /var/run/openvswitch
+          type: DirectoryOrCreate
+      # Host /host-proc directory
+      - name: host-proc
+        hostPath:
+          path: /host-proc
+          type: Directory
+      
+      # Restart policy
+      restartPolicy: Always
+      
+      # DNS policy
+      dnsPolicy: ClusterFirst
+      
+      # Termination grace period
+      terminationGracePeriodSeconds: 30
+
+---
+# ServiceAccount for the device plugin
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vduse-device-plugin
+  namespace: kube-system
+  labels:
+    app: vduse-device-plugin
+
+---
+# ClusterRole with necessary permissions
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vduse-device-plugin
+  labels:
+    app: vduse-device-plugin
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch"]
+
+---
+# ClusterRoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vduse-device-plugin
+  labels:
+    app: vduse-device-plugin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vduse-device-plugin
+subjects:
+- kind: ServiceAccount
+  name: vduse-device-plugin
+  namespace: kube-system 

@@ -1,0 +1,51 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: vduse-cluster
+nodes:
+- role: control-plane
+  image: kindest/node:v1.33.0
+  extraMounts:
+  # Mount host /dev for device access
+  - hostPath: /dev
+    containerPath: /dev
+    propagation: HostToContainer
+  # Ensure device plugin directory exists
+  - hostPath: /var/lib/kubelet/device-plugins
+    containerPath: /var/lib/kubelet/device-plugins
+    propagation: Bidirectional
+  # Mount host /proc for proc access
+  - hostPath: /proc
+    containerPath: /host-proc
+    propagation: HostToContainer
+  # Mount host /sys for sysfs access (necessary for driverctl set-override command)
+  - hostPath: /sys
+    containerPath: /host-sys
+    propagation: Bidirectional
+  # Additional port mappings for registry access from host
+  extraPortMappings:
+  - containerPort: 30500
+    hostPort: 5000
+    protocol: TCP
+- role: worker
+  image: kindest/node:v1.33.0
+  #kubeadmConfigPatches:
+ # - |
+ #   kind: KubeletConfiguration
+ #   serializeImagePulls: false
+ #   registryPullQPS: 10
+ #   registryBurst: 20
+  extraMounts:
+  - hostPath: /dev
+    containerPath: /dev
+    propagation: HostToContainer
+  - hostPath: /var/lib/kubelet/device-plugins
+    containerPath: /var/lib/kubelet/device-plugins
+    propagation: Bidirectional
+  # Mount host /proc for proc access
+  - hostPath: /proc
+    containerPath: /host-proc
+    propagation: HostToContainer
+  # Mount host /sys for sysfs access (necessary for driverctl set-override command)
+  - hostPath: /sys
+    containerPath: /host-sys
+    propagation: Bidirectional

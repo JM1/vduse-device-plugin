@@ -1,0 +1,311 @@
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: openvswitch
+  namespace: kube-system
+  labels:
+    app: openvswitch
+    component: network
+spec:
+  # Explicit update strategy to ensure controlled rollout with only one pod per node
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: openvswitch
+  template:
+    metadata:
+      labels:
+        app: openvswitch
+        component: network
+    spec:
+      hostNetwork: true
+      hostPID: true
+      serviceAccountName: openvswitch
+      tolerations:
+      - operator: "Exists"
+      nodeSelector:
+        kubernetes.io/os: linux
+      initContainers:
+      - name: ovs-modules-loader
+        image: localhost:30500/vduse-ovs:latest
+        imagePullPolicy: Always
+        command: ["/bin/bash"]
+        args:
+        - -c
+        - |
+          set -ex
+          # Load OVS kernel modules
+          modprobe openvswitch || echo "openvswitch module already loaded or not available"
+          modprobe vport_geneve || echo "vport_geneve module already loaded or not available"
+          modprobe vport_vxlan || echo "vport_vxlan module already loaded or not available"
+          # Create OVS directories
+          mkdir -p /host/var/run/openvswitch
+          mkdir -p /host/var/log/openvswitch
+          mkdir -p /host/etc/openvswitch
+        securityContext:
+          privileged: true
+          runAsUser: 0
+        volumeMounts:
+        - name: host-var
+          mountPath: /host/var
+        - name: host-etc
+          mountPath: /host/etc
+        - name: modules
+          mountPath: /lib/modules
+          readOnly: true
+      containers:
+      - name: ovsdb-server
+        image: localhost:30500/vduse-ovs:latest
+        imagePullPolicy: Always
+        command: ["/bin/bash"]
+        args:
+        - -c
+        - |
+          set -ex
+          
+          # Initialize database if it doesn't exist
+          if [ ! -f /var/run/openvswitch/conf.db ]; then
+            ovsdb-tool create /var/run/openvswitch/conf.db /usr/share/openvswitch/vswitch.ovsschema
+          fi
+
+          # Start ovsdb-server in foreground
+          exec ovsdb-server /var/run/openvswitch/conf.db \
+            --remote=punix:/var/run/openvswitch/db.sock \
+            --remote=db:Open_vSwitch,Open_vSwitch,manager_options \
+            --pidfile=/var/run/openvswitch/ovsdb-server.pid \
+            --log-file=/var/log/openvswitch/ovsdb-server.log
+        securityContext:
+          privileged: true
+          runAsUser: 0
+        env:
+        - name: OVS_RUNDIR
+          value: "/var/run/openvswitch"
+        - name: OVS_LOGDIR
+          value: "/var/log/openvswitch"
+        - name: OVS_DBDIR
+          value: "/etc/openvswitch"
+        volumeMounts:
+        - name: ovs-run
+          mountPath: /var/run/openvswitch
+        - name: ovs-log
+          mountPath: /var/log/openvswitch
+        - name: ovs-etc
+          mountPath: /etc/openvswitch
+        - name: dev
+          mountPath: /dev
+        livenessProbe:
+          exec:
+            command:
+            - /bin/bash
+            - -c
+            - "ovs-vsctl --timeout=5 list Open_vSwitch"
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          exec:
+            command:
+            - /bin/bash
+            - -c
+            - "test -S /var/run/openvswitch/db.sock"
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      - name: ovs-vswitchd
+        image: localhost:30500/vduse-ovs:latest
+        imagePullPolicy: Always
+        command: ["/bin/bash"]
+        args:
+        - -c
+        - |
+          set -ex
+          
+          # Wait for ovsdb-server to be ready
+          while ! ovs-vsctl --timeout=5 list Open_vSwitch &>/dev/null; do
+            echo "Waiting for ovsdb-server to be ready..."
+            sleep 1
+          done
+          
+          # Configure DPDK if needed
+          ovs-vsctl --no-wait set Open_vSwitch . other_config:dpdk-init="true" || true
+          ovs-vsctl --no-wait set Open_vSwitch . other_config:userspace-tso-enable="true" || true
+          
+          # Start ovs-vswitchd in foreground
+          exec ovs-vswitchd \
+            --pidfile=/var/run/openvswitch/ovs-vswitchd.pid \
+            --log-file=/var/log/openvswitch/ovs-vswitchd.log
+        securityContext:
+          privileged: true
+          runAsUser: 0
+          capabilities:
+            add:
+            - NET_ADMIN
+            - SYS_ADMIN
+            - IPC_LOCK
+        env:
+        - name: OVS_RUNDIR
+          value: "/var/run/openvswitch"
+        - name: OVS_LOGDIR
+          value: "/var/log/openvswitch"
+        - name: OVS_DBDIR
+          value: "/etc/openvswitch"
+        volumeMounts:
+        - name: ovs-run
+          mountPath: /var/run/openvswitch
+        - name: ovs-log
+          mountPath: /var/log/openvswitch
+        - name: ovs-etc
+          mountPath: /etc/openvswitch
+        - name: dev
+          mountPath: /dev
+        - name: sys
+          mountPath: /sys
+        - name: hugepages
+          mountPath: /dev/hugepages
+        livenessProbe:
+          exec:
+            command:
+            - /bin/bash
+            - -c
+            - "ovs-vsctl --timeout=5 list-br"
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          exec:
+            command:
+            - /bin/bash
+            - -c
+            - "test -S /var/run/openvswitch/ovs-vswitchd.ctl"
+          initialDelaySeconds: 10
+          periodSeconds: 5
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+            hugepages-2Mi: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+            hugepages-2Mi: 256Mi
+      - name: ovs-bridge-setup
+        image: localhost:30500/vduse-ovs:latest
+        imagePullPolicy: Always
+        command: ["/bin/bash"]
+        args:
+        - -c
+        - |
+          set -ex
+          
+          # Wait for ovs-vswitchd to be ready
+          while ! ovs-vsctl --timeout=5 list Open_vSwitch &>/dev/null; do
+            echo "Waiting for ovs-vswitchd..."
+            sleep 2
+          done
+          
+          # Create bridges if they don't exist
+          if ! ovs-vsctl br-exists br0; then
+            echo "Creating bridge br0..."
+            ovs-vsctl add-br br0 -- set bridge br0 datapath_type=netdev
+          fi
+          
+          if ! ovs-vsctl br-exists br1; then
+            echo "Creating bridge br1..."
+            ovs-vsctl add-br br1 -- set bridge br1 datapath_type=netdev
+          fi
+          
+          # Keep container running to maintain bridges
+          echo "OVS bridges setup complete. Monitoring..."
+          while true; do
+            if ovs-vsctl list-br | grep -q br0 && ovs-vsctl list-br | grep -q br1; then
+              echo "$(date): Bridges br0 and br1 are active"
+            else
+              echo "$(date): WARNING: One or more bridges are missing"
+              # Recreate missing bridges
+              ovs-vsctl br-exists br0 || ovs-vsctl add-br br0 -- set bridge br0 datapath_type=netdev
+              ovs-vsctl br-exists br1 || ovs-vsctl add-br br1 -- set bridge br1 datapath_type=netdev
+            fi
+            sleep 30
+                     done
+        securityContext:
+          privileged: true
+          runAsUser: 0
+        env:
+        - name: OVS_RUNDIR
+          value: "/var/run/openvswitch"
+        volumeMounts:
+        - name: ovs-run
+          mountPath: /var/run/openvswitch
+        - name: ovs-log
+          mountPath: /var/log/openvswitch
+        - name: ovs-etc
+          mountPath: /etc/openvswitch
+        livenessProbe:
+          exec:
+            command:
+            - /bin/bash
+            - -c
+            - "ovs-vsctl list-br | grep -E '(br0|br1)'"
+          initialDelaySeconds: 60
+          periodSeconds: 30
+      volumes:
+      - name: ovs-run
+        hostPath:
+          path: /var/run/openvswitch
+          type: DirectoryOrCreate
+      - name: ovs-log
+        hostPath:
+          path: /var/log/openvswitch
+          type: DirectoryOrCreate
+      - name: ovs-etc
+        hostPath:
+          path: /etc/openvswitch
+          type: DirectoryOrCreate
+      - name: host-var
+        hostPath:
+          path: /var
+      - name: host-etc
+        hostPath:
+          path: /etc
+      - name: dev
+        hostPath:
+          path: /dev
+      - name: sys
+        hostPath:
+          path: /sys
+      - name: hugepages
+        emptyDir:
+          medium: HugePages-2Mi
+          sizeLimit: 256Mi
+      - name: modules
+        hostPath:
+          path: /lib/modules
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openvswitch
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: openvswitch
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list", "watch", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: openvswitch
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: openvswitch
+subjects:
+- kind: ServiceAccount
+  name: openvswitch
+  namespace: kube-system 

@@ -1,0 +1,51 @@
+# OpenVSwitch Container Image
+# This image pre-installs OpenVSwitch and related packages to avoid
+# runtime installation in the DaemonSet containers.
+
+FROM fedora:rawhide
+
+LABEL maintainer="VDUSE Device Plugin Team"
+LABEL description="OpenVSwitch container image with pre-installed packages"
+LABEL version="1.0"
+
+# Update package cache and install OpenVSwitch packages
+RUN dnf update -y && \
+    dnf install -y \
+        openvswitch \
+        python3-openvswitch \
+        iproute \
+        procps-ng \
+        util-linux \
+        which \
+        curl \
+        && \
+    dnf clean all && \
+    rm -rf /var/cache/dnf/*
+
+# Create necessary directories for OVS
+RUN mkdir -p \
+    /var/run/openvswitch \
+    /var/log/openvswitch \
+    /etc/openvswitch \
+    /usr/share/openvswitch
+
+# Set environment variables
+ENV OVS_RUNDIR=/var/run/openvswitch
+ENV OVS_LOGDIR=/var/log/openvswitch  
+ENV OVS_DBDIR=/etc/openvswitch
+
+# Ensure OVS binaries are in PATH
+ENV PATH=/usr/bin:/usr/sbin:$PATH
+
+# Add a non-root user for security (though containers will run privileged)
+RUN useradd -r -s /bin/false ovs
+
+# Default working directory
+WORKDIR /
+
+# Health check to verify OVS installation
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD ovs-vsctl --version || exit 1
+
+# Default command (will be overridden in deployment)
+CMD ["/bin/bash"] 

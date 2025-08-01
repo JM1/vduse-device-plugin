@@ -1,0 +1,169 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vduse-system
+  labels:
+    name: vduse-system
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vduse-labeler
+  namespace: vduse-system
+  labels:
+    app: vduse-labeler
+    component: admission-controller
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: vduse-labeler
+  template:
+    metadata:
+      labels:
+        app: vduse-labeler
+    spec:
+      serviceAccountName: vduse-labeler
+      containers:
+      - name: vduse-labeler
+        image: localhost:30500/vduse-labeler:latest
+        imagePullPolicy: Always
+        args:
+        - --addr=:8443
+        - --cert-file=/etc/certs/tls.crt
+        - --key-file=/etc/certs/tls.key
+        #- --log-level=info
+        - --log-level=debug
+        - --log-format=json
+        ports:
+        - containerPort: 8443
+          name: webhook
+          protocol: TCP
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8443
+            scheme: HTTPS
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8443
+            scheme: HTTPS
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        resources:
+          limits:
+            cpu: 100m
+            memory: 128Mi
+          requests:
+            cpu: 50m
+            memory: 64Mi
+        volumeMounts:
+        - name: certs
+          mountPath: /etc/certs
+          readOnly: true
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 65534
+          capabilities:
+            drop:
+            - ALL
+      volumes:
+      - name: certs
+        secret:
+          secretName: vduse-labeler-certs
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vduse-labeler
+  namespace: vduse-system
+  labels:
+    app: vduse-labeler
+spec:
+  ports:
+  - name: webhook
+    port: 443
+    targetPort: 8443
+    protocol: TCP
+  selector:
+    app: vduse-labeler
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vduse-labeler
+  namespace: vduse-system
+  labels:
+    app: vduse-labeler
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vduse-labeler
+  labels:
+    app: vduse-labeler
+rules: []  # The webhook only needs to receive admission requests, no additional permissions needed
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vduse-labeler
+  labels:
+    app: vduse-labeler
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vduse-labeler
+subjects:
+- kind: ServiceAccount
+  name: vduse-labeler
+  namespace: vduse-system
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: vduse-labeler
+  labels:
+    app: vduse-labeler
+webhooks:
+- name: vduse-pod-labeler.vduse.com
+  admissionReviewVersions:
+  - v1
+  - v1beta1
+  clientConfig:
+    service:
+      name: vduse-labeler
+      namespace: vduse-system
+      path: /mutate
+    # caBundle will be injected by cert-manager or manual certificate setup
+    caBundle: ""
+  failurePolicy: Fail
+  matchPolicy: Equivalent
+  rules:
+  - apiGroups: [""]
+    apiVersions: ["v1"]
+    resources: ["pods"]
+    operations: ["CREATE", "UPDATE"]
+  sideEffects: None
+  timeoutSeconds: 10
+  # Only process pods that request VDUSE resources for efficiency
+  objectSelector:
+    matchExpressions:
+    - key: app
+      operator: NotIn
+      values: ["vduse-device-plugin", "vduse-labeler"]  # Skip our own pods
+  namespaceSelector:
+    matchExpressions:
+    - key: name
+      operator: NotIn
+      values: ["kube-system", "kube-public", "kube-node-lease", "vduse-system"]  # Skip system namespaces 
